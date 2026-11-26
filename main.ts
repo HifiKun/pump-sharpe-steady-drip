@@ -7,8 +7,10 @@
 // version buys young coins, in their first slots after the CreateEvent, before
 // the crowd arrives — and only when the opening tape looks honest: the creator
 // has not sold, sells are a small share of the early flow, and the buyer set
-// is neither a single wallet nor an instant bundle of dozens.
-//
+// is neither a single wallet nor an instant bundle of dozens. Each position
+risks a fixed 0.10 SOL (capped at 1% of the curve's real reserve) and exits
+fast on a +10% take-profit, a −4.5% stop, a 3% trailing stop, or a 400-slot
+time stop.
 // How one batch is answered: the hello message fixes the caps (max 5 open
 // positions, at most 16 orders per reply, 1% of real reserve per buy), each batch
 // carries that slot's events plus the fills of earlier orders, and the bot sends
@@ -29,19 +31,19 @@ const MIN_BUY_SOL = 0.02; // smallest buy worth sending (cap must clear this)
 const MIN_REAL_SOL = 0.2; // curve needs this much real SOL to be tradable
 const MAX_REAL_SOL = 30; // above this the launch is no longer early
 const MIN_AGE_SLOTS = 2; // youngest age (slots since CreateEvent) for a buy
-const MAX_AGE_SLOTS = 150; // oldest age at which a first buy may still be decided
+const MAX_AGE_SLOTS = 300; // oldest age at which a first buy may still be decided
 const MIN_RUNUP = 0.0; // price must not be below its create price
-const MAX_RUNUP = 0.15; // ... and not more than 15% above it: never chase
-const MAX_SELL_RATIO = 0.35; // early sold SOL over early bought SOL, at most
+const MAX_RUNUP = 0.25; // ... and not more than 25% above it: never chase
+const MAX_SELL_RATIO = 0.45; // early sold SOL over early bought SOL, at most
 const MIN_BUYERS = 2; // distinct non-creator buyers before entry, at least
-const MAX_BUYERS = 30; // ... at most: an instant bundle is a dump in waiting
-const MIN_TRADES = 3; // trades seen on the curve before an entry
+const MAX_BUYERS = 50; // ... at most: an instant bundle is a dump in waiting
+const MIN_TRADES = 2; // trades seen on the curve before an entry
 const MIN_NET_BUY_SOL = 0.05; // net SOL flowing in since creation
-const TAKE_PROFIT = 0.08; // sell when value >= cost * 1.08
-const STOP_LOSS = 0.05; // sell when value <= cost * 0.95
+const TAKE_PROFIT = 0.10; // sell when value >= cost * 1.10
+const STOP_LOSS = 0.045; // sell when value <= cost * 0.955
 const TRAIL_ARM = 0.05; // trailing stop arms once value >= cost * 1.05
 const TRAIL_DROP = 0.03; // ... then sell when value falls 3% from its peak
-const MAX_HOLD_SLOTS = 800; // time stop: sell whatever is left after this
+const MAX_HOLD_SLOTS = 400; // time stop: sell whatever is left after this
 const COOLDOWN_SLOTS = 500; // slots to wait after an exit before re-entering
 const BUY_SLIPPAGE_BPS = 5000; // buys tolerate 50% slippage (fills matter more)
 const SELL_SLIPPAGE_BPS = 10_000; // sells always go out: exits must land
