@@ -1,11 +1,13 @@
-// Steady Drip — a small-stake, quick-flip paper bot for the pump.fun replay.
+// Steady Drip v2 — an early-launch sniper for the pump.fun replay.
 //
-// The ranking is hourly Sharpe ratio, not raw PnL, so this bot optimises for many
-// small, steady, low-variance wins instead of one lucky moonshot: it buys a coin
-// only after a short burst of genuine buy pressure, risks a small fixed stake,
-// and exits fast on a modest take-profit, a tight stop, or a trailing stop once
-// a position has shown a gain. Losers are cut before they can dent the equity
-// curve; winners are banked instead of ridden into a dump.
+// The ranking is hourly Sharpe ratio, not raw PnL, so this bot optimises for
+// many small, steady, low-variance wins instead of one lucky moonshot. The
+// lesson of the first version is that buying AFTER a rise means buying the
+// top: on pump.fun a burst of buying is usually followed by a dump. So this
+// version buys young coins, in their first slots after the CreateEvent, before
+// the crowd arrives — and only when the opening tape looks honest: the creator
+// has not sold, sells are a small share of the early flow, and the buyer set
+// is neither a single wallet nor an instant bundle of dozens.
 //
 // How one batch is answered: the hello message fixes the caps (max 5 open
 // positions, at most 16 orders per reply, 1% of real reserve per buy), each batch
@@ -16,58 +18,55 @@
 // Price of a mint is virtual quote reserves over virtual token reserves, read
 // from the curve the harness keeps current. A buy is sized in SOL; a sell moves
 // the whole holding. Fees run about 1.25% a side plus a flat tx fee, so a round
-// trip needs roughly +3% just to break even — the take-profit sits well above
-// that and the stop well inside the usual pump.fun noise.
+// trip needs roughly +3% just to break even — the take-profit sits above that,
+// the stop is tight, and no position is held past its time stop.
 
 import { runBot, type Batch, type BotState, type BuyInput, type OrderInput, type Pubkey, type SellInput } from './vendor/makefun-bot.ts';
 
 // --- tunables (SOL unless noted) -------------------------------------------
-const STAKE_SOL = 0.12; // SOL risked per fresh position
+const STAKE_SOL = 0.10; // SOL risked per fresh position
 const MIN_BUY_SOL = 0.02; // smallest buy worth sending (cap must clear this)
-const MIN_REAL_SOL = 0.3; // curve needs this much real SOL to be tradable
-const MAX_REAL_SOL = 80; // above this the curve is near completion; skip
-const MIN_AGE_SLOTS = 40; // slots after CreateEvent before an entry is allowed
-const LOOKBACK_SLOTS = 240; // window for the entry signal (~100 s of slots)
-const MIN_RISE = 0.03; // price must be up at least 3% over the lookback
-const MAX_RISE = 0.45; // ... but not more than 45%: never chase a parabolic top
-const MIN_NET_BUY_SOL = 0.2; // net SOL flowing in over the lookback
-const MIN_BUYERS = 3; // distinct buying wallets over the lookback
-const MIN_TRADES = 4; // trades seen on the curve before an entry
-const TAKE_PROFIT = 0.10; // sell when value >= cost * 1.10
-const STOP_LOSS = 0.06; // sell when value <= cost * 0.94
-const TRAIL_ARM = 0.06; // trailing stop arms once value >= cost * 1.06
-const TRAIL_DROP = 0.04; // ... then sell when value falls 4% from its peak
-const MAX_HOLD_SLOTS = 2500; // time stop: sell whatever is left after this
+const MIN_REAL_SOL = 0.2; // curve needs this much real SOL to be tradable
+const MAX_REAL_SOL = 30; // above this the launch is no longer early
+const MIN_AGE_SLOTS = 2; // youngest age (slots since CreateEvent) for a buy
+const MAX_AGE_SLOTS = 150; // oldest age at which a first buy may still be decided
+const MIN_RUNUP = 0.0; // price must not be below its create price
+const MAX_RUNUP = 0.15; // ... and not more than 15% above it: never chase
+const MAX_SELL_RATIO = 0.35; // early sold SOL over early bought SOL, at most
+const MIN_BUYERS = 2; // distinct non-creator buyers before entry, at least
+const MAX_BUYERS = 30; // ... at most: an instant bundle is a dump in waiting
+const MIN_TRADES = 3; // trades seen on the curve before an entry
+const MIN_NET_BUY_SOL = 0.05; // net SOL flowing in since creation
+const TAKE_PROFIT = 0.08; // sell when value >= cost * 1.08
+const STOP_LOSS = 0.05; // sell when value <= cost * 0.95
+const TRAIL_ARM = 0.05; // trailing stop arms once value >= cost * 1.05
+const TRAIL_DROP = 0.03; // ... then sell when value falls 3% from its peak
+const MAX_HOLD_SLOTS = 800; // time stop: sell whatever is left after this
 const COOLDOWN_SLOTS = 500; // slots to wait after an exit before re-entering
-const MAX_ENTRIES_PER_MINT = 2; // entries allowed on one mint over the run
 const BUY_SLIPPAGE_BPS = 5000; // buys tolerate 50% slippage (fills matter more)
 const SELL_SLIPPAGE_BPS = 10_000; // sells always go out: exits must land
 const CATCHUP_BATCH = 4000; // after this many batches, loosen up if behind pace
 const CATCHUP_COINS = 15; // ... when fewer distinct coins are round-tripped
 const CATCHUP_STAKE_SOL = 0.06; // smaller stake for catch-up entries
-const CATCHUP_MIN_RISE = 0.01; // lower bar for catch-up entries
+const CATCHUP_MAX_AGE = 600; // catch-up entries may take older coins
 
 interface PricePoint {
   slot: number;
   price: number;
 }
 
-interface FlowPoint {
-  slot: number;
-  /** +sol for a buy, -sol for a sell (SOL, float). */
-  signedSol: number;
-  user: string;
-  isBuy: boolean;
-}
-
 interface MintTape {
   createdSlot: number | null;
+  creator: string | null;
   firstPrice: number | null;
   prices: PricePoint[];
-  flow: FlowPoint[];
   trades: number;
   entries: number;
   lastExitSlot: number;
+  creatorSold: boolean;
+  buyLamports: bigint;
+  sellLamports: bigint;
+  buyers: Set<string>;
 }
 
 interface Held {
@@ -83,7 +82,11 @@ const roundTripped = new Set<Pubkey>();
 function tapeFor(mint: Pubkey): MintTape {
   let t = tapes.get(mint);
   if (t === undefined) {
-    t = { createdSlot: null, firstPrice: null, prices: [], flow: [], trades: 0, entries: 0, lastExitSlot: -1_000_000 };
+    t = {
+      createdSlot: null, creator: null, firstPrice: null, prices: [],
+      trades: 0, entries: 0, lastExitSlot: -1_000_000,
+      creatorSold: false, buyLamports: 0n, sellLamports: 0n, buyers: new Set<string>(),
+    };
     tapes.set(mint, t);
   }
   return t;
@@ -130,6 +133,7 @@ await runBot({
       const t = tapeFor(e.mint);
       if (e.event === 'CreateEvent') {
         t.createdSlot = e.slot;
+        t.creator = e.creator;
         const p = curvePrice(BigInt(e.virtual_quote_reserves), BigInt(e.virtual_token_reserves));
         if (p > 0 && t.firstPrice === null) t.firstPrice = p;
       } else if (e.event === 'TradeEvent') {
@@ -140,8 +144,14 @@ await runBot({
           t.prices.push({ slot: e.slot, price: p });
           if (t.prices.length > 120) t.prices.shift();
         }
-        t.flow.push({ slot: e.slot, signedSol: Number(BigInt(e.sol_amount)) / 1e9 * (e.is_buy ? 1 : -1), user: e.user, isBuy: e.is_buy });
-        if (t.flow.length > 200) t.flow.shift();
+        const sol = BigInt(e.sol_amount);
+        if (e.is_buy) {
+          t.buyLamports += sol;
+          if (e.user !== t.creator) t.buyers.add(e.user);
+        } else {
+          t.sellLamports += sol;
+          if (e.user === t.creator) t.creatorSold = true;
+        }
       }
     }
     // Marks refresh the price of mints we hold or have orders on.
@@ -204,16 +214,14 @@ await runBot({
     orders.length = 0;
     orders.push(...exits);
 
-    // --- entries ------------------------------------------------------------
+    // --- entries: young coins with an honest opening tape -------------------
     const catchUp = state.seq >= CATCHUP_BATCH && roundTripped.size < CATCHUP_COINS;
     const stakeLamports = BigInt(Math.round((catchUp ? CATCHUP_STAKE_SOL : STAKE_SOL) * 1e9));
-    const minRise = catchUp ? CATCHUP_MIN_RISE : MIN_RISE;
+    const maxAge = catchUp ? CATCHUP_MAX_AGE : MAX_AGE_SLOTS;
     const maxOrders = state.hello.caps.max_orders_per_batch;
     let free = state.freeCashLamports();
     let openSlots = state.hello.caps.max_open_positions - state.committedPositionCount();
 
-    // Candidate mints, in first-seen order: this batch's events first, then
-    // anything already on the tape that is still undecided.
     const candidates: Pubkey[] = [];
     const seenThisBatch = new Set<Pubkey>();
     for (const e of batch.events) {
@@ -230,44 +238,26 @@ await runBot({
       if (pendingSell.has(mint)) continue;
       const t = tapes.get(mint);
       if (t === undefined) continue;
-      if (t.entries >= MAX_ENTRIES_PER_MINT) continue;
+      if (t.entries >= 1) continue;
       if (slot - t.lastExitSlot < COOLDOWN_SLOTS) continue;
       const curve = state.curves.get(mint);
       if (curve === undefined || curve.complete) continue;
-      if (t.createdSlot !== null && slot - t.createdSlot < MIN_AGE_SLOTS) continue;
+      if (t.createdSlot === null) continue;
+      const age = slot - t.createdSlot;
+      if (age < MIN_AGE_SLOTS || age > maxAge) continue;
       if (t.trades < MIN_TRADES) continue;
+      if (t.creatorSold) continue;
+      if (t.buyers.size < MIN_BUYERS || t.buyers.size > MAX_BUYERS) continue;
+      const sellRatio = t.buyLamports === 0n ? 1 : Number(t.sellLamports) / Number(t.buyLamports);
+      if (sellRatio > MAX_SELL_RATIO) continue;
+      const netSol = Number(t.buyLamports - t.sellLamports) / 1e9;
+      if (netSol < MIN_NET_BUY_SOL) continue;
       const realSol = Number(curve.real_quote_reserves) / 1e9;
-      if (realSol < MIN_REAL_SOL || realSol > (catchUp ? 150 : MAX_REAL_SOL)) continue;
+      if (realSol < MIN_REAL_SOL || realSol > MAX_REAL_SOL) continue;
       const price = priceNow(state, mint);
       if (price <= 0 || t.firstPrice === null || t.firstPrice <= 0) continue;
-
-      // Entry signal over the lookback window: rising price, net buy flow,
-      // several distinct buyers. The window is anchored at the oldest price
-      // sample still inside it, so a flat coin never qualifies.
-      const from = slot - LOOKBACK_SLOTS;
-      let base: number | null = null;
-      for (const p of t.prices) {
-        if (p.slot >= from) {
-          base = p.price;
-          break;
-        }
-      }
-      if (base === null || base <= 0) continue;
-      const rise = price / base - 1;
-      if (rise < minRise || rise > MAX_RISE) continue;
-      let netSol = 0;
-      const buyers = new Set<string>();
-      let buys = 0;
-      for (const f of t.flow) {
-        if (f.slot < from) continue;
-        netSol += f.signedSol;
-        if (f.isBuy) {
-          buys += 1;
-          buyers.add(f.user);
-        }
-      }
-      if (netSol < MIN_NET_BUY_SOL) continue;
-      if (buys < MIN_BUYERS || buyers.size < MIN_BUYERS) continue;
+      const runup = price / t.firstPrice - 1;
+      if (runup < MIN_RUNUP || runup > MAX_RUNUP) continue;
 
       const cap = state.maxBuyLamports(mint);
       if (cap < BigInt(Math.round(MIN_BUY_SOL * 1e9))) continue;
