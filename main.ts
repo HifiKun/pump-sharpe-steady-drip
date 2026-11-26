@@ -8,9 +8,9 @@
 // the crowd arrives — and only when the opening tape looks honest: the creator
 // has not sold, sells are a small share of the early flow, and the buyer set
 // is neither a single wallet nor an instant bundle of dozens. Each position
-risks a fixed 0.10 SOL (capped at 1% of the curve's real reserve) and exits
-fast on a +10% take-profit, a −4.5% stop, a 3% trailing stop, or a 400-slot
-time stop.
+// risks a fixed 0.10 SOL (capped at 1% of the curve's real reserve) and exits
+// fast on a +10% take-profit, a −4.5% stop, a 3% trailing stop, or a 400-slot
+// time stop.
 // How one batch is answered: the hello message fixes the caps (max 5 open
 // positions, at most 16 orders per reply, 1% of real reserve per buy), each batch
 // carries that slot's events plus the fills of earlier orders, and the bot sends
